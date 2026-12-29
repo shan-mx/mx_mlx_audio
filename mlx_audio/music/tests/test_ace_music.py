@@ -613,3 +613,147 @@ def test_stream_metadata_is_independent_across_windows_and_final_tail(total):
     assert final.prompt["music_tokens"] == [0] * total
     assert first.prompt["music_tokens"] is not final.prompt["music_tokens"]
     assert first.prompt["condition"] is not final.prompt["condition"]
+
+
+class TestAceMusicOptimizations(unittest.TestCase):
+    def test_deferred_gdn_matches_reference_across_pending_and_verify(self):
+        from mlx_audio.lm.models.gated_delta import gated_delta_update
+        from mlx_audio.music.models.ace_music.dspark import deferred_gdn_verify
+
+        mx.random.seed(7)
+        Hk, Hv, Dk, Dv = 2, 4, 32, 32
+        state0 = mx.random.normal((1, Hv, Dv, Dk)).astype(mx.float32) * 0.1
+        A_log = mx.random.normal((Hv,)).astype(mx.float32) * 0.1
+        dt_bias = mx.random.normal((Hv,)).astype(mx.float32) * 0.1
+
+        kp = mx.random.normal((1, 2, Hk, Dk)).astype(mx.bfloat16) * 0.2
+        vp = mx.random.normal((1, 2, Hv, Dv)).astype(mx.bfloat16) * 0.2
+        ap = mx.random.normal((1, 2, Hv)).astype(mx.float32) * 0.1
+        bp = mx.random.normal((1, 2, Hv)).astype(mx.float32) * 0.1
+
+        q = mx.random.normal((1, 5, Hk, Dk)).astype(mx.bfloat16) * 0.2
+        k = mx.random.normal((1, 5, Hk, Dk)).astype(mx.bfloat16) * 0.2
+        v = mx.random.normal((1, 5, Hv, Dv)).astype(mx.bfloat16) * 0.2
+        a = mx.random.normal((1, 5, Hv)).astype(mx.float32) * 0.1
+        b = mx.random.normal((1, 5, Hv)).astype(mx.float32) * 0.1
+
+        y_def, base_def = deferred_gdn_verify(
+            q, k, v, a, b, A_log, dt_bias, state0, pending=(kp, vp, ap, bp)
+        )
+        _, base_ref = gated_delta_update(kp, kp, vp, ap, bp, A_log, dt_bias, state0, use_kernel=False)
+        y_ref, _ = gated_delta_update(q, k, v, a, b, A_log, dt_bias, base_ref, use_kernel=False)
+        mx.eval(y_def, base_def, y_ref, base_ref)
+
+        self.assertLess(float(mx.abs(base_def - base_ref).max().item()), 1e-4)
+        self.assertLess(float(mx.abs(y_def.astype(mx.float32) - y_ref.astype(mx.float32)).max().item()), 2e-2)
+
+    def test_dspark_ctx_cache_and_drafter_forward(self):
+        from mlx_audio.music.models.ace_music.dspark import DSparkConfig, DSparkDrafter
+
+        mx.random.seed(11)
+        cfg = DSparkConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=64,
+            block_size=4,
+            mask_token_id=63,
+            markov_rank=8,
+            target_layer_ids=(0, 1),
+        )
+        drafter = DSparkDrafter(cfg, share_embed_head=True)
+        caches = drafter.make_ctx_cache()
+        ctx_in = mx.random.normal((1, 5, 2 * 32)) * 0.1
+        proj = drafter.project_context(ctx_in, ctx_offset=0)
+        drafter.commit_context(proj, keep=3, ctx_caches=caches)
+        self.assertEqual(caches[0].length, 3)
+
+        block_ids = mx.array([[4, 63, 63, 63]], dtype=mx.int32)
+        h = drafter.backbone(block_ids, block_offset=3, ctx_caches=caches)
+        logits = drafter.compute_logits(h[:, :3, :])
+        mx.eval(logits)
+        self.assertEqual(logits.shape, (1, 3, 64))
+        # with_block must not mutate committed length
+        self.assertEqual(caches[0].length, 3)
+
+    def test_metal3_narrow_7x7_and_fused_decoder_kernels(self):
+        if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+            self.skipTest("Metal GPU required")
+        from mlx_audio.music.models.ace_music.decoder_kernels import (
+            Metal3NarrowConv7x7,
+            bias_snake_kernel,
+            interleave_both_snake_kernel,
+        )
+
+        mx.random.seed(13)
+        x = mx.random.normal((2, 8, 64, 128)).astype(mx.float16) * 0.2
+        w = mx.random.normal((2, 7, 7, 128)).astype(mx.float16) * 0.05
+        b = mx.random.normal((2,)).astype(mx.float16) * 0.1
+        ref_7x7 = mx.conv2d(x, w, padding=3) + b
+        fast_7x7 = Metal3NarrowConv7x7(w, b)(x)
+        mx.eval(ref_7x7, fast_7x7)
+        self.assertLess(float(mx.abs(ref_7x7 - fast_7x7).max().item()), 1e-2)
+
+        # bias_snake_kernel vs reference
+        x2 = mx.random.normal((2, 4, 16, 32)).astype(mx.float16) * 0.3
+        b2 = mx.random.normal((32,)).astype(mx.float16) * 0.1
+        alpha = mx.abs(mx.random.normal((16,)).astype(mx.float16)) + 0.5
+        inv_beta = mx.abs(mx.random.normal((16,)).astype(mx.float16)) + 0.5
+        (bs_out,) = bias_snake_kernel()(
+            inputs=[x2, b2, alpha, inv_beta],
+            template=[("SIZE", x2.size), ("CHANNELS", 32), ("BINS", 16)],
+            grid=(x2.size, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[x2.shape],
+            output_dtypes=[x2.dtype],
+        )
+        xb = (x2 + b2).astype(mx.float16).astype(mx.float32)
+        bs_ref = (xb + inv_beta.astype(mx.float32)[:, None] * mx.square(mx.sin(xb * alpha.astype(mx.float32)[:, None]))).astype(mx.float16)
+        mx.eval(bs_out, bs_ref)
+        self.assertLess(float(mx.abs(bs_out - bs_ref).max().item()), 5e-3)
+
+        # interleave_both_snake_kernel vs reference (stride=2)
+        both = mx.random.normal((2, 4, 8, 2 * 16)).astype(mx.float16) * 0.2
+        sc = mx.random.normal((2, 4, 8, 16)).astype(mx.float16) * 0.2
+        na = mx.abs(mx.random.normal((16,)).astype(mx.float16)) + 0.5
+        nb = mx.abs(mx.random.normal((16,)).astype(mx.float16)) + 0.5
+        out_sh = (2, 4, 16, 16)
+        y_k, z_k = interleave_both_snake_kernel()(
+            inputs=[both, sc, na, nb],
+            template=[("SIZE", int(np.prod(out_sh))), ("CHANNELS", 16), ("STRIDE", 2), ("OUT_BINS", 16)],
+            grid=(int(np.prod(out_sh)), 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[out_sh, out_sh],
+            output_dtypes=[both.dtype, both.dtype],
+        )
+        y_ref = (both.reshape(2, 4, 8, 2, 16) + sc[:, :, :, None, :]).reshape(out_sh)
+        yf = y_ref.astype(mx.float32)
+        z_ref = (yf + nb.astype(mx.float32)[:, None] * mx.square(mx.sin(yf * na.astype(mx.float32)[:, None]))).astype(mx.float16)
+        mx.eval(y_k, z_k, y_ref, z_ref)
+        self.assertLess(float(mx.abs(y_k - y_ref).max().item()), 2e-3)
+        self.assertLess(float(mx.abs(z_k - z_ref).max().item()), 5e-3)
+
+
+def test_whole_song_mode_runs_single_dit_and_decoder_pass():
+    pipeline = planning_pipeline(PLAN)
+    pipeline.first, pipeline.last, pipeline.bits = 10, 11, 8
+    pipeline._sample.side_effect = [[PLAN], (10 for _ in range(875))]
+    dit_calls = []
+
+    def fake_dit(ids, *args, **kwargs):
+        dit_calls.append((len(ids), kwargs.get("full_context")))
+        return mx.zeros((len(ids), 128)), None
+
+    pipeline.dit = SimpleNamespace(generate=fake_dit)
+    pipeline.decoder = SimpleNamespace(
+        decode=lambda latent: mx.zeros((len(latent) * SAMPLES_PER_FRAME, 2))
+    )
+    chunks = list(pipeline.generate("piano", duration=35.0, streaming=False))
+    assert len(chunks) == 1
+    assert dit_calls == [(875, True)]
+    assert not chunks[0].is_streaming_chunk
+    assert chunks[0].is_final_chunk
+    assert chunks[0].samples == 875 * SAMPLES_PER_FRAME

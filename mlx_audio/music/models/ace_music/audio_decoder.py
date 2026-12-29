@@ -9,14 +9,11 @@ predicts the real and imaginary STFT parts (2048 bins, 4 spectrum frames per lat
 frame), followed by the inverse STFT (4096-point Hann window, hop 480).
 
 On M5-class GPUs the convolutions of the FP16 model run on the tensor matmul primitive
-(``tensor_conv.py``), with the phase interleave, the shortcut and the Snake
-activations applied inside the kernels; other devices and FP32 use MLX's convolution.
-
-Tensors are ``[batch, time, frequency, channels]``. The default is FP16 with the spectrum
-converted to FP32 before the inverse STFT; run with ``MLX_CONV_WINOGRAD=0`` (direct
-convolution is both faster and closer to the reference on these shapes). Long inputs follow the reference
-chunking: 128-frame chunks every 96 frames, the last chunk aligned to the end, and each
-chunk contributes its samples away from the 16-frame overlap margins.
+(``tensor_conv.py``), with the phase interleave, the shortcut and the Snake activations
+applied inside the kernels. On M1–M4 Metal GPUs (FP16), ``stride=(1, *)`` upsampling
+phases are zero-padded to a single fused 3x3 Winograd convolution with fused bias+Snake,
+fused interleave+next-Snake, and a Metal 3 simdgroup 7x7 output convolution
+(``decoder_kernels.py``).
 """
 
 import json
@@ -24,7 +21,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from . import tensor_conv
+from . import decoder_kernels, tensor_conv
 from .istft import FFT_SIZE, overlap_add
 
 # (time stride, frequency stride) of the seven upsampling blocks.
@@ -32,17 +29,7 @@ STRIDES = ((2, 2), (2, 2), (1, 2), (1, 2), (1, 4), (1, 2), (1, 2))
 
 
 def _phases(kernel, stride):
-    """Split a transposed convolution along one axis into ordinary convolutions.
-
-    A transposed convolution with ``kernel`` taps, stride ``s`` and padding
-    ``(kernel - s) // 2`` writes ``s`` output positions per input position. Output
-    phase ``r`` only ever meets the taps ``s * j + c`` (``c = (r + padding) % s``), so it
-    is an ordinary convolution of the input with ``kernel / s`` taps. Computing the
-    phases separately avoids convolving an input that is mostly inserted zeros.
-
-    Returns, per group of phases that share the same padding, ``(taps, low, high)``:
-    ``taps[r]`` lists the tap indices of phase ``r`` in correlation order.
-    """
+    """Split a transposed convolution along one axis into ordinary convolutions."""
     padding, count = (kernel - stride) // 2, kernel // stride
     groups = {}
     for phase in range(stride):
@@ -74,16 +61,12 @@ def _interleave_kernel():
         input_names=["low", "high", "shortcut"],
         output_names=["y"],
         source="""
-            // Output [batch, time, frequency * STRIDE, channels]; the first half of the
-            // phases of every input bin comes from `low`, the second half from `high`,
-            // each stored as [.., frequency, phase, channel]. The shortcut (bias included)
-            // is at the input resolution and is added to every phase.
             uint index = thread_position_in_grid.x;
             if (index >= SIZE) return;
             uint channel = index % CHANNELS;
             uint position = index / CHANNELS;
             uint phase = position % STRIDE;
-            uint cell = position / STRIDE;              // batch, time, input frequency
+            uint cell = position / STRIDE;
             uint group = STRIDE / 2;
             uint source = (cell * group + phase % group) * CHANNELS + channel;
             float value = phase < group ? low[source] : high[source];
@@ -100,9 +83,7 @@ class AceMusicFlashAudioDecoder:
             name: value.astype(dtype)
             for name, value in mx.load(str(assets / "weights.safetensors")).items()
         }
-        mx.eval(
-            self.weights
-        )  # compiled blocks capture these; evaluate once, not per traced shape
+        mx.eval(self.weights)
         self.dtype = dtype
         self.width = self.config["width"]
         self.samples_per_latent = self.config["samples_per_latent"]
@@ -111,11 +92,15 @@ class AceMusicFlashAudioDecoder:
             self.config["chunk_overlap"],
         )
         self.chunk_batch = chunk_batch
-        # On M5-class GPUs the convolutions run on the tensor matmul primitive (FP16 only).
         self.tensor = dtype == mx.float16 and tensor_conv.available()
+        self.wino_fast = (
+            not self.tensor
+            and dtype == mx.float16
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        )
         self.snake_kernel = _snake_kernel()
         self.interleave_kernel = _interleave_kernel()
-        # Transposed convolutions as per-phase ordinary convolutions, built once.
         self.upsample = {
             name: self._phase_convolutions(f"{name}.transposed_conv.weight", stride)
             for name, stride in (
@@ -124,6 +109,9 @@ class AceMusicFlashAudioDecoder:
             )
         }
         self.conv1, self.merged, self.projection, self.next_block = {}, {}, {}, {}
+        self.wino_upsample = {}
+        self.proj_bias = {}
+        self.narrow_output = None
         if self.tensor:
             strides = dict(
                 [("pre_split_block", (1, 1))]
@@ -131,14 +119,12 @@ class AceMusicFlashAudioDecoder:
             )
             names = list(strides)
             for index, (name, stride) in enumerate(strides.items()):
-                # The 1x1 shortcut projection, with the transposed convolution's bias folded in.
                 projection = self.weights.pop(f"{name}.projection.weight")
                 self.projection[name] = tensor_conv.TensorConv(
                     [(projection[:, None, None, :], (0, 0))],
                     self.weights.pop(f"{name}.projection.bias")
                     + self.weights.pop(f"{name}.transposed_conv.bias"),
                 )
-                # conv1 stores its result with the bias and the following Snake applied.
                 self.conv1[name] = tensor_conv.TensorConv(
                     [(self.weights.pop(f"{name}.conv1.weight"), (1, 1))],
                     self.weights.pop(f"{name}.conv1.bias"),
@@ -146,8 +132,6 @@ class AceMusicFlashAudioDecoder:
                 )
                 groups = self.upsample.pop(name)
                 if stride[0] == 1:
-                    # All phases in one kernel, written interleaved with the shortcut added.
-                    # It also returns the result after the next block's Snake, which that block starts with.
                     self.next_block[name] = (
                         names[index + 1] if index + 1 < len(names) else None
                     )
@@ -188,21 +172,58 @@ class AceMusicFlashAudioDecoder:
                     for entry in entries
                 ],
             )
+        elif self.wino_fast:
+            self.bias_snake_kernel = decoder_kernels.bias_snake_kernel()
+            self.interleave_both_kernel = decoder_kernels.interleave_both_kernel()
+            self.interleave_both_snake_kernel = decoder_kernels.interleave_both_snake_kernel()
+            all_names = ["pre_split_block"] + [f"decoder_stream.{i}" for i in range(len(STRIDES))]
+            for name in all_names:
+                self.proj_bias[name] = (
+                    self.weights[f"{name}.projection.bias"]
+                    + self.weights[f"{name}.transposed_conv.bias"]
+                )
+            # Zero-pad (3, 2) frequency-upsampling phase pairs to a single fused (3, 3) kernel
+            # so MLX dispatches its Winograd F(6, 3) Metal path once instead of two direct convs.
+            for index, stride in enumerate(STRIDES):
+                if stride[0] == 1 and stride[1] > 1:
+                    name = f"decoder_stream.{index}"
+                    groups = self.upsample[name]
+                    if len(groups) == 2:
+                        (lw, lf, lt, _, lfp), (hw, hf, ht, _, hfp) = groups
+                        if (
+                            lw.shape[1:3] == (3, 2)
+                            and hw.shape[1:3] == (3, 2)
+                            and lf[0] == 1
+                            and lt[0] == 1
+                            and hf[0] == 1
+                            and ht[0] == 1
+                            and lfp + hfp == list(range(stride[1]))
+                        ):
+                            z = mx.zeros((lw.shape[0], 3, 1, lw.shape[3]), dtype=lw.dtype)
+                            lw3 = mx.concatenate([lw, z], axis=2) if lf[1] == 1 else mx.concatenate([z, lw], axis=2)
+                            hw3 = mx.concatenate([hw, z], axis=2) if hf[1] == 1 else mx.concatenate([z, hw], axis=2)
+                            self.wino_upsample[name] = mx.contiguous(mx.concatenate([lw3, hw3], axis=0))
+                            del self.upsample[name]
+            out_w = self.weights["output_conv.weight"]
+            if out_w.shape == (2, 7, 7, 128):
+                self.narrow_output = decoder_kernels.Metal3NarrowConv7x7(
+                    out_w, self.weights["output_conv.bias"]
+                )
+                mx.eval(self.narrow_output.arrays())
+            mx.eval(self.upsample, self.wino_upsample, self.proj_bias)
         else:
             mx.eval(self.upsample)
         mx.eval(self.weights)
-        # Batched and full-precision runs keep the original lower-memory staged path.
         self.compile_blocks = (
             dtype == mx.float16
             and chunk_batch == 1
             and mx.metal.is_available()
-            and mx.device_info().get("device_name") == "Apple M5 Max"
         )
         self.compiled_blocks = {}
 
     def _phase_convolutions(self, name, stride):
         """[(weight, low padding, high padding, time phases, frequency phases)] for one transposed convolution."""
-        weight = self.weights.pop(name)  # (out, kernel_time, kernel_frequency, in)
+        weight = self.weights.pop(name)
         convolutions = []
         for time_taps, time_low, time_high in _phases(weight.shape[1], stride[0]):
             for frequency_taps, frequency_low, frequency_high in _phases(
@@ -232,7 +253,6 @@ class AceMusicFlashAudioDecoder:
         )
         if x.ndim == 3:
             return x + inverse_beta * mx.square(mx.sin(x * alpha))
-        # One pass with no intermediate tensors; the feature maps here are the largest in the model.
         (y,) = self.snake_kernel(
             inputs=[x, alpha, inverse_beta],
             template=[
@@ -248,12 +268,6 @@ class AceMusicFlashAudioDecoder:
         return y
 
     def _tensor_block(self, x, activated, name, stride):
-        """The residual block on the tensor kernels; same result as ``_block``.
-
-        ``activated`` is ``x`` after this block's Snake when the previous block already
-        computed it. Returns the output and, when available, the output after the next
-        block's Snake.
-        """
         batch, time, frequency, _ = x.shape
         alpha, inverse_beta = (
             self.weights[f"{name}.act.alpha"],
@@ -265,7 +279,6 @@ class AceMusicFlashAudioDecoder:
         x = self.conv1[name](activated, alpha=alpha, inverse_beta=inverse_beta)
         channels = shortcut.shape[-1]
         if name in self.merged:
-            # [.., frequency, phase * channels] is the interleaved [.., frequency * stride, channels].
             shape = (batch, time, frequency * stride[1], channels)
             following = self.next_block[name]
             if following is None:
@@ -300,10 +313,115 @@ class AceMusicFlashAudioDecoder:
     def _linear(self, x, name):
         return x @ self.weights[f"{name}.weight"].T + self.weights[f"{name}.bias"]
 
+    def _wino_block(self, x, activated, name, stride, next_name):
+        """FP16 Metal block using fused bias+Snake, single Winograd 3x3 upsample, and fused next-Snake."""
+        batch, time, frequency, _ = x.shape
+        shortcut = x @ self.weights[f"{name}.projection.weight"].T + self.proj_bias[name]
+        s1 = activated if activated is not None else self._snake(x, f"{name}.act")
+        c1 = mx.conv2d(s1, self.weights[f"{name}.conv1.weight"], padding=1)
+        (s2,) = self.bias_snake_kernel(
+            inputs=[
+                c1,
+                self.weights[f"{name}.conv1.bias"],
+                self.weights[f"{name}.act.alpha"],
+                self.weights[f"{name}.act.inverse_beta"],
+            ],
+            template=[
+                ("SIZE", c1.size),
+                ("CHANNELS", c1.shape[-1]),
+                ("BINS", c1.shape[-2]),
+            ],
+            grid=(c1.size, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[c1.shape],
+            output_dtypes=[c1.dtype],
+        )
+        channels = s2.shape[-1]
+        if name in self.wino_upsample:
+            both = mx.conv2d(s2, self.wino_upsample[name], padding=1)
+            out_shape = (batch, time, frequency * stride[1], channels)
+            out_size = batch * time * frequency * stride[1] * channels
+            if next_name is not None:
+                y, z = self.interleave_both_snake_kernel(
+                    inputs=[
+                        both,
+                        shortcut,
+                        self.weights[f"{next_name}.act.alpha"],
+                        self.weights[f"{next_name}.act.inverse_beta"],
+                    ],
+                    template=[
+                        ("SIZE", out_size),
+                        ("CHANNELS", channels),
+                        ("STRIDE", stride[1]),
+                        ("OUT_BINS", frequency * stride[1]),
+                    ],
+                    grid=(out_size, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[out_shape, out_shape],
+                    output_dtypes=[both.dtype, both.dtype],
+                )
+                return y, z
+            (y,) = self.interleave_both_kernel(
+                inputs=[both, shortcut],
+                template=[
+                    ("SIZE", out_size),
+                    ("CHANNELS", channels),
+                    ("STRIDE", stride[1]),
+                ],
+                grid=(out_size, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[out_shape],
+                output_dtypes=[both.dtype],
+            )
+            return y, None
+        phases = {}
+        for weight, low, high, time_phases, frequency_phases in self.upsample[name]:
+            y = mx.conv_general(s2, weight, padding=(list(low), list(high)))
+            y = y.reshape(
+                batch,
+                time,
+                frequency,
+                len(time_phases),
+                len(frequency_phases),
+                channels,
+            )
+            for t, time_phase in enumerate(time_phases):
+                for f, frequency_phase in enumerate(frequency_phases):
+                    phases[time_phase, frequency_phase] = y[:, :, :, t, f]
+        rows = [
+            mx.stack([phases[t, f] for f in range(stride[1])], axis=3)
+            for t in range(stride[0])
+        ]
+        y = (mx.stack(rows, axis=2) + shortcut[:, :, None, :, None]).reshape(
+            batch, time * stride[0], frequency * stride[1], channels
+        )
+        return y, None
+
+    def _run_wino_block(self, x, activated, name, stride, next_name, compile_ok):
+        if not self.compile_blocks or not compile_ok:
+            y, z = self._wino_block(x, activated, name, stride, next_name)
+            mx.eval(y) if z is None else mx.eval(y, z)
+            return y, z
+        key = (name, x.shape[1], activated is not None, next_name)
+        if key not in self.compiled_blocks:
+            if activated is not None:
+                self.compiled_blocks[key] = mx.compile(
+                    lambda xi, ai: self._wino_block(xi, ai, name, stride, next_name)
+                )
+            else:
+                self.compiled_blocks[key] = mx.compile(
+                    lambda xi: self._wino_block(xi, None, name, stride, next_name)
+                )
+        if activated is not None:
+            y, z = self.compiled_blocks[key](x, activated)
+        else:
+            y, z = self.compiled_blocks[key](x)
+        mx.eval(y) if z is None else mx.eval(y, z)
+        return y, z
+
     def _block(self, x, name, stride, *, staged=False):
         """Residual upsampling block: output [batch, time * stride[0], frequency * stride[1], channels]."""
         batch, time, frequency, _ = x.shape
-        # A 1x1 projection commutes with nearest upsampling, so project at the input resolution.
         shortcut = (
             self._linear(x, f"{name}.projection")
             + self.weights[f"{name}.transposed_conv.bias"]
@@ -323,7 +441,6 @@ class AceMusicFlashAudioDecoder:
         channels = x.shape[-1]
         convolutions = self.upsample[name]
         if stride[0] == 1 and stride[1] > 1:
-            # The large maps: two phase groups along frequency, written out in one pass.
             (low_weight, low_from, low_to, _, _), (
                 high_weight,
                 high_from,
@@ -376,7 +493,6 @@ class AceMusicFlashAudioDecoder:
         return x.reshape(batch, time * stride[0], frequency * stride[1], channels)
 
     def _run_block(self, x, name, stride, fixed_chunk):
-        """Compile each fixed-weight block once and release its intermediates at its boundary."""
         if not self.compile_blocks or not fixed_chunk:
             return self._block(x, name, stride, staged=True)
         if name not in self.compiled_blocks:
@@ -387,7 +503,7 @@ class AceMusicFlashAudioDecoder:
         mx.eval(output)
         return output
 
-    def _spectrum(self, latent):
+    def _spectrum(self, latent, trim=0):
         """[batch, frames, 128] -> real/imaginary spectrum [batch * 2, 4 * frames, 2048, 2] (left rows first)."""
         batch, frames, _ = latent.shape
         name = "bottleneck_block"
@@ -395,27 +511,58 @@ class AceMusicFlashAudioDecoder:
         x = self._linear(
             self._snake(x, f"{name}.act2"), f"{name}.conv2"
         ) + self._linear(latent, f"{name}.shortcut")
-        # Channels are stored as (8 * width) groups of 8 frequency bins.
         x = x.reshape(batch, frames, 8 * self.width, 8).transpose(0, 1, 3, 2)
         if self.tensor:
             return self._tensor_spectrum(x)
+        if self.wino_fast:
+            return self._wino_spectrum(x, frames == self.chunk, trim=trim)
         x = self._run_block(x, "pre_split_block", (1, 1), frames == self.chunk)
-        # The two halves of the channels are the left and right streams; they share every later weight.
         x = mx.concatenate(mx.split(x, 2, axis=-1), axis=0)
         for index, stride in enumerate(STRIDES):
+            if index == 3 and trim:
+                x = mx.contiguous(x[:, trim:-trim])
             x = self._run_block(
-                x, f"decoder_stream.{index}", stride, frames == self.chunk
+                x, f"decoder_stream.{index}", stride, frames == self.chunk and not (trim and index >= 3)
             )
-        return (
+        spectrum = (
             mx.conv2d(x, self.weights["output_conv.weight"], padding=3)
             + self.weights["output_conv.bias"]
         )
+        if trim:
+            spectrum = mx.pad(spectrum, [(0, 0), (trim, trim), (0, 0), (0, 0)])
+        return spectrum
+
+    def _wino_spectrum(self, x, fixed_chunk, trim=0):
+        x, _ = self._run_wino_block(x, None, "pre_split_block", (1, 1), None, fixed_chunk)
+        x = mx.concatenate(mx.split(x, 2, axis=-1), axis=0)
+        activated = None
+        for index, stride in enumerate(STRIDES):
+            if index == 3 and trim:
+                x = mx.contiguous(x[:, trim:-trim])
+                if activated is not None:
+                    activated = mx.contiguous(activated[:, trim:-trim])
+            next_name = (
+                f"decoder_stream.{index + 1}"
+                if (index + 1 < len(STRIDES) and f"decoder_stream.{index}" in self.wino_upsample)
+                else None
+            )
+            x, activated = self._run_wino_block(
+                x, activated, f"decoder_stream.{index}", stride, next_name, fixed_chunk
+            )
+        if self.narrow_output is not None:
+            spectrum = self.narrow_output(x)
+        else:
+            spectrum = (
+                mx.conv2d(x, self.weights["output_conv.weight"], padding=3)
+                + self.weights["output_conv.bias"]
+            )
+        if trim:
+            spectrum = mx.pad(spectrum, [(0, 0), (trim, trim), (0, 0), (0, 0)])
+        return spectrum
 
     def _tensor_spectrum(self, x):
-        """The blocks and the output convolution on the tensor kernels."""
         x, activated = self._tensor_block(x, None, "pre_split_block", (1, 1))
         mx.eval(x, activated)
-        # The two halves of the channels are the left and right streams; they share every later weight.
         x, activated = (
             mx.concatenate(mx.split(value, 2, axis=-1), axis=0)
             for value in (x, activated)
@@ -424,15 +571,12 @@ class AceMusicFlashAudioDecoder:
             x, activated = self._tensor_block(
                 x, activated, f"decoder_stream.{index}", stride
             )
-            # Evaluate at each block boundary so that its intermediates are released.
             mx.eval(x) if activated is None else mx.eval(x, activated)
         return self.output(x)
 
-    def _decode_chunks(self, chunks):
-        """[n, frames, 128] -> [n, 2, frames * samples_per_latent]."""
+    def _decode_chunks(self, chunks, trim=0):
         count, frames, _ = chunks.shape
-        spectrum = self._spectrum(chunks.astype(self.dtype)).astype(mx.float32)
-        # Complex bins last, plus the zero Nyquist bin the model does not predict.
+        spectrum = self._spectrum(chunks.astype(self.dtype), trim=trim).astype(mx.float32)
         bins = mx.pad(
             spectrum[..., 0] + 1j * spectrum[..., 1], [(0, 0), (0, 0), (0, 1)]
         )
@@ -441,30 +585,42 @@ class AceMusicFlashAudioDecoder:
         return audio.reshape(2, count, -1).swapaxes(0, 1)
 
     def iter_pcm(self, latent, *, start_sample=0):
-        """Yield contiguous stereo PCM pieces from an offset on the original chunk grid."""
+        yield from self._pieces(latent, start_sample, offline=False)
+
+    def _pieces(self, latent, start_sample, offline):
         latent = latent.astype(mx.float32)
         total, spl = latent.shape[0], self.samples_per_latent
         if not 0 <= start_sample <= total * spl:
             raise ValueError("start_sample outside latent window")
         if start_sample == total * spl:
             return
-        hop = self.chunk - self.overlap
+        compact = (
+            offline
+            and not start_sample
+            and not self.tensor
+            and self.dtype == mx.float16
+            and (self.chunk, self.overlap, self.chunk_batch) == (128, 32, 1)
+            and mx.metal.is_available()
+        )
+        overlap = 20 if compact else self.overlap
+        hop = self.chunk - overlap
         starts = list(range(0, total - self.chunk + 1, hop))
         if not starts or starts[-1] + self.chunk != total:
             starts.append(max(0, total - self.chunk))
-        margin = (self.overlap // 2) * spl
+        margin = (overlap // 2) * spl
         position = start_sample
         for first in range(0, len(starts), self.chunk_batch):
             group = starts[first : first + self.chunk_batch]
             last_group = first + len(group) == len(starts)
-            # PCM up to the stream's committed position will never be played again.
             group_end = min(total, group[-1] + self.chunk) * spl
             if not last_group:
                 group_end -= margin
             if group_end <= position:
                 continue
+            trim = 20 if compact and first and not last_group else 0
             audio = self._decode_chunks(
-                mx.stack([latent[start : start + self.chunk] for start in group])
+                mx.stack([latent[start : start + self.chunk] for start in group]),
+                trim=trim,
             )
             for offset, start in enumerate(group):
                 index = first + offset
@@ -472,15 +628,13 @@ class AceMusicFlashAudioDecoder:
                 absolute_end = start * spl + end
                 if absolute_end <= position:
                     continue
-                # The end-aligned last chunk may overlap more than the regular margins.
                 piece = audio[offset, :, position - start * spl : end].T
                 mx.eval(piece)
                 yield piece
                 position = absolute_end
 
     def decode(self, latent, *, start_sample=0):
-        """Return all requested float32 stereo samples in one array."""
-        pieces = list(self.iter_pcm(latent, start_sample=start_sample))
+        pieces = list(self._pieces(latent, start_sample, offline=True))
         return (
             mx.concatenate(pieces, axis=0)
             if pieces

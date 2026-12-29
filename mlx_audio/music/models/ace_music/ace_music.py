@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import warnings
 from copy import deepcopy
 from pathlib import Path
@@ -18,7 +19,7 @@ from mlx_audio.tts.models.base import GenerationResult
 
 from . import prompting
 from .config import GenerationRequest, ModelConfig
-from .timeline import SAMPLE_RATE, Timeline
+from .timeline import SAMPLE_RATE, WINDOW_FRAMES, Timeline
 
 
 def load_runtime_weights(model_path):
@@ -59,6 +60,7 @@ class Model(nn.Module):
 
         from .audio_decoder import AceMusicFlashAudioDecoder
         from .dit import AceMusicFlashDiT
+        from .dspark import DSparkDrafter
 
         # Quantize physical layers once, before the loop creates shared logical visits.
         if model.bits != 16:
@@ -72,6 +74,24 @@ class Model(nn.Module):
         model.first, model.last = prompting.validate_music_tokenizer(model.tokenizer)
         model.stops = prompting.stop_token_ids(model.tokenizer)
         model.think_stops = prompting.cot_stop_token_ids(model.tokenizer)
+
+        drafter_dir = model_path / "drafter"
+        use_dspark = os.environ.get("MX_ACE_DSPARK", "1").lower() not in ("0", "false")
+        if use_dspark and (drafter_dir / "model.safetensors").is_file():
+            # Rejection sampling keeps target distribution exact regardless of drafter precision,
+            # so a 4-bit drafter paired with an 8-bit target preserves exact 8-bit output while
+            # cutting drafter memory and latency in half.
+            default_dbits = 16 if model.bits == 16 else 4
+            dbits = int(os.environ.get("MX_ACE_DRAFTER_BITS", str(default_dbits)))
+            loop_depth = (len(model.language_model.layers) - 16) // 8
+            model.drafter = DSparkDrafter.load(
+                drafter_dir,
+                loop_depth=loop_depth,
+                bits=dbits,
+                target_embed=model.language_model.language_model.model.embed_tokens,
+            )
+        else:
+            model.drafter = None
         model.dit = AceMusicFlashDiT(model_path / "dit", text_bits=model.bits)
         model.decoder = AceMusicFlashAudioDecoder(model_path / "decoder")
         mx.clear_cache()
@@ -89,6 +109,7 @@ class Model(nn.Module):
         generate_score: bool = False,
         score: str | None = None,
         language: str | None = None,
+        streaming: bool = True,
         progress_callback=None,
         negative_prompt: str | None = None,
         **kwargs,
@@ -106,10 +127,15 @@ class Model(nn.Module):
             generate_score=generate_score,
             score=score,
             language=language,
+            streaming=streaming,
             progress_callback=progress_callback,
         )
         started = perf_counter()
-        iterator = self._stream_generate(request)
+        iterator = (
+            self._stream_generate(request)
+            if request.streaming
+            else self._whole_song_generate(request)
+        )
         expected_start = 0
         try:
             for index, (audio, start, metadata, final) in enumerate(iterator):
@@ -133,16 +159,15 @@ class Model(nn.Module):
                     audio_samples={"samples": samples, "start_sample": start},
                     processing_time_seconds=elapsed,
                     peak_memory_usage=mx.get_peak_memory() / 1e9,
-                    is_streaming_chunk=True,
+                    is_streaming_chunk=request.streaming,
                     is_final_chunk=final,
                 )
         finally:
             iterator.close()
+            self._prefix_state = None
 
     def _sample(self, text, stage, *, seed, limit, progress=None):
-        from mlx_audio.lm.generate import generate_step
-
-        from .sampling import make_logits_processor, make_sampler
+        from .dspark import speculative_sample_stage
 
         ids = self.tokenizer.encode(text, add_special_tokens=False)
         if len(ids) + limit > 24576:
@@ -150,33 +175,78 @@ class Model(nn.Module):
                 "The prompt and requested generation exceed the 24576-token loop context"
             )
         model = self.language_model
+        drafter = getattr(self, "drafter", None)
+        stage_ids = None
+        block_range = None
         if stage == "music":
-            model.set_head(
-                allow=list(range(self.first, self.last + 1)) + sorted(self.stops)
-            )
+            stage_ids = list(range(self.first, self.last + 1)) + sorted(self.stops)
             temperature, top_k, top_p, penalty, window = 1.0, 100, 0.95, 1.2, 50
+            stops = set(self.stops)
         elif stage == "abc":
-            model.set_head(
-                block=(
-                    int(self.tokenizer.convert_tokens_to_ids("<|endoftext|>")),
-                    self.last,
-                )
+            block_range = (
+                int(self.tokenizer.convert_tokens_to_ids("<|endoftext|>")),
+                self.last,
             )
             temperature, top_k, top_p, penalty, window = 0.7, 30, 0.9, 1.005, 100
+            stops = set(self.stops)
         else:
-            model.set_head(block=(self.first, self.last))
+            block_range = (self.first, self.last)
             temperature, top_k, top_p, penalty, window = 1.0, 30, 0.9, 1.0, 0
-        processors = [make_logits_processor(len(ids), penalty, window)]
-        iterator = generate_step(
-            mx.array(ids),
+            stops = set(self.stops)
+        if not hasattr(model, "language_model"):
+            from mlx_audio.lm.generate import generate_step
+            from .sampling import make_logits_processor, make_sampler
+
+            if stage_ids is not None:
+                model.set_head(allow=stage_ids)
+            elif block_range is not None:
+                model.set_head(block=block_range)
+            processors = [make_logits_processor(len(ids), penalty, window)]
+            raw_iter = generate_step(
+                mx.array(ids),
+                model,
+                max_tokens=limit,
+                sampler=make_sampler(temperature, top_k, top_p, seed=seed),
+                logits_processors=processors,
+            )
+            seen = []
+            try:
+                for index, (token, _) in enumerate(raw_iter):
+                    if progress and (index % 25 == 0 or index + 1 == limit):
+                        progress(stage, index + 1, limit)
+                    if token in self.stops:
+                        break
+                    seen.append(token)
+                    yield token
+                    if stage == "plan" and token in self.think_stops:
+                        break
+                    if stage == "abc" and "</abc>" in self.tokenizer.decode(seen):
+                        break
+            finally:
+                raw_iter.close()
+                model.set_head()
+            return
+        prefix_state = getattr(self, "_prefix_state", None)
+        iterator = speculative_sample_stage(
             model,
-            max_tokens=limit,
-            sampler=make_sampler(temperature, top_k, top_p, seed=seed),
-            logits_processors=processors,
+            drafter,
+            ids,
+            stage=stage,
+            limit=limit,
+            seed=seed,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            penalty=penalty,
+            window=window,
+            stops=stops,
+            stage_ids=stage_ids,
+            block_range=block_range,
+            prefix_state=prefix_state,
         )
         seen = []
         try:
-            for index, (token, _) in enumerate(iterator):
+            for index, token in enumerate(iterator):
                 if progress and (index % 25 == 0 or index + 1 == limit):
                     progress(stage, index + 1, limit)
                 if token in self.stops:
@@ -266,8 +336,60 @@ class Model(nn.Module):
             {"plan": plan, "score": score, "condition": condition},
         )
 
+    def _whole_song_generate(self, request):
+        """Render the complete song in one DiT pass and one Decoder pass (no window overlap)."""
+        started = perf_counter()
+        self._prefix_state = {}
+        prefix, condition, metadata = self._plan(request)
+        codes = []
+        metadata.update(
+            text=request.prompt,
+            lyrics=request.lyrics,
+            seed=request.seed,
+            music_tokens=codes,
+            weight_bits=self.bits,
+        )
+        limit = prompting.code_generation_budget(request.duration)
+        iterator = self._sample(
+            prefix,
+            "music",
+            seed=request.seed + 1,
+            limit=limit,
+            progress=request.progress_callback,
+        )
+        try:
+            for token in iterator:
+                if not self.first <= token <= self.last:
+                    raise RuntimeError(f"Unexpected token in the music stage: {token}")
+                codes.append(token - self.first)
+        finally:
+            iterator.close()
+            self._prefix_state = None
+        if len(codes) < 2:
+            raise RuntimeError(
+                "The language model generated fewer than two music tokens"
+            )
+        if request.progress_callback:
+            request.progress_callback("denoise", 0, len(codes))
+        latent, _ = self.dit.generate(
+            codes,
+            condition,
+            mx.zeros((0, 128), dtype=mx.float32),
+            seed=request.seed % 2**32,
+            redo=0,
+            steps=request.steps,
+            scale=request.guidance,
+            full_context=True,
+        )
+        if request.progress_callback:
+            request.progress_callback("decode", len(codes), len(codes))
+        pcm = self.decoder.decode(latent)
+        metadata["seconds"] = perf_counter() - started
+        yield pcm, 0, metadata, True
+
     def _stream_generate(self, request):
         started = perf_counter()
+        self._prefix_state = {}
         prefix, condition, metadata = self._plan(request)
         codes, timeline = [], Timeline()
         metadata.update(
@@ -283,6 +405,8 @@ class Model(nn.Module):
             while (window := timeline.next_window(len(codes), closed)) is not None:
                 if request.progress_callback:
                     request.progress_callback("denoise", window.start, limit)
+                win_len = window.end - window.start
+                compact_tail = window.final and win_len < WINDOW_FRAMES
                 latent, _ = self.dit.generate(
                     codes[window.start : window.end],
                     condition,
@@ -291,6 +415,7 @@ class Model(nn.Module):
                     redo=window.redo,
                     steps=request.steps,
                     scale=request.guidance,
+                    full_context=compact_tail,
                 )
                 if request.progress_callback:
                     request.progress_callback("decode", window.end, limit)
@@ -317,6 +442,7 @@ class Model(nn.Module):
                 yield from render(False)
         finally:
             iterator.close()
+            self._prefix_state = None
         if len(codes) < 2:
             raise RuntimeError(
                 "The language model generated fewer than two music tokens"

@@ -19,6 +19,7 @@ DOWNLOAD_PATTERNS = [
     "lm/*",
     "dit/*",
     "decoder/*",
+    "drafter/*",
 ]
 
 
@@ -47,6 +48,7 @@ class GenerationRequest:
     generate_score: bool = False
     score: str | None = None
     language: str | None = None
+    streaming: bool = True
     progress_callback: Callable[[str, int, int], None] | None = None
 
     def __post_init__(self):

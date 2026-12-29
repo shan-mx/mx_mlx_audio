@@ -49,28 +49,18 @@ def _gdn(layer, x, kernel):
     refiner_query = (
         q  # The refiner reads the post-convolution query before L2 normalization.
     )
-    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6)
-    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    inv_scale = layer.head_k_dim**-0.5
+    rms_eps = 1e-6 * inv_scale**2
+    q_n = (inv_scale**2) * mx.fast.rms_norm(q, None, rms_eps)
+    k_n = inv_scale * mx.fast.rms_norm(k, None, rms_eps)
     a = layer.in_proj_a(x).astype(mx.float32)
     beta = mx.sigmoid(layer.in_proj_b(x)).astype(mx.float32)
     log_decay = -mx.exp(layer.A_log.astype(mx.float32)) * nn.softplus(a + layer.dt_bias)
     recurrent = mx.zeros(
         (batch, layer.num_v_heads, layer.head_v_dim, layer.head_k_dim), dtype=mx.float32
     )
-    out, _ = kernel(
-        q.astype(mx.float32) * (layer.head_k_dim**-0.5),
-        k.astype(mx.float32),
-        v.astype(mx.float32),
-        mx.exp(log_decay),
-        beta,
-        recurrent,
-    )
-    # The original GDN returns the input dtype before gated RMS normalization.
-    out = out.astype(x.dtype).astype(mx.float32)
-    normalized = (
-        mx.fast.rms_norm(out, None, layer.layer_norm_epsilon).astype(x.dtype)
-        * layer.norm.weight
-    )
+    out, _ = kernel(q_n, k_n, v, mx.exp(log_decay), beta, recurrent)
+    normalized = mx.fast.rms_norm(out, layer.norm.weight, layer.layer_norm_epsilon)
     gate = nn.silu(layer.in_proj_z(x).reshape(v.shape).astype(mx.float32))
     return (
         layer.out_proj((normalized * gate).astype(x.dtype).reshape(batch, time, -1)),
@@ -124,16 +114,29 @@ def _refiner_constants(weights, config, *, bidirectional):
     return result
 
 
-def _attention_with_query(layer, x, mask):
-    """Run native attention and recover its normalized, rotated query."""
-    # The shared language module exposes only the mixed output. Keep its attention implementation and
-    # construct the same query expression for MLX's compiled graph to share.
-    output = layer(x, mask)
-    q, _ = mx.split(
-        layer.q_proj(x).reshape(*x.shape[:2], layer.num_attention_heads, -1), 2, axis=-1
+def _attention_with_query(layer, x, mask, *, audio_start=None, audio_only=False):
+    """Run attention once and return both output and normalized rotated query (no double QKV)."""
+    B, L, _ = x.shape
+    q_proj_out = layer.q_proj(x)
+    q, gate = mx.split(
+        q_proj_out.reshape(B, L, layer.num_attention_heads, -1), 2, axis=-1
     )
+    gate = gate.reshape(B, L, -1)
+    k = layer.k_norm(
+        layer.k_proj(x).reshape(B, L, layer.num_key_value_heads, -1)
+    ).transpose(0, 2, 1, 3)
+    v = layer.v_proj(x).reshape(B, L, layer.num_key_value_heads, -1).transpose(0, 2, 1, 3)
     q = layer.rope(layer.q_norm(q).transpose(0, 2, 1, 3))
-    return output, q.transpose(0, 2, 1, 3)
+    k = layer.rope(k)
+    if audio_only and audio_start is not None:
+        q_a = q[:, :, audio_start:, :]
+        gate_a = gate[:, audio_start:, :]
+        out = mx.fast.scaled_dot_product_attention(q_a, k, v, scale=layer.scale, mask=mask)
+        out = out.transpose(0, 2, 1, 3).reshape(B, L - audio_start, -1)
+        return layer.o_proj(out * mx.sigmoid(gate_a)), q_a.transpose(0, 2, 1, 3)
+    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=layer.scale, mask=mask)
+    out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+    return layer.o_proj(out * mx.sigmoid(gate)), q.transpose(0, 2, 1, 3)
 
 
 def _apply_refiner(output, query, constants, audio_start, mask):
@@ -204,12 +207,50 @@ class Tower:
             if x.shape[1] >= WINDOW_FRAMES
             else gated_delta.gated_delta_kernel
         )
+        last_idx = len(self.layers) - 1
         for index, layer in enumerate(self.layers):
             normalized = _rms(x, layer.input_layernorm.weight, self.eps)
             constants = self.refiner_constants.get(index)
+            is_last_audio = (
+                index == last_idx
+                and self.bidirectional
+                and not layer.is_linear
+                and constants is not None
+                and audio_start is not None
+            )
             if not layer.is_linear:
                 if constants is None:
                     update = layer.self_attn(normalized, attention)
+                elif is_last_audio:
+                    update, query = _attention_with_query(
+                        layer.self_attn,
+                        normalized,
+                        attention,
+                        audio_start=audio_start,
+                        audio_only=True,
+                    )
+                    key_r, val_r, scale_r = constants
+                    batch_r, _, heads_r, dim_r = query.shape
+                    qa = query.transpose(0, 2, 1, 3)
+                    delta_r = mx.fast.scaled_dot_product_attention(
+                        qa, key_r[None], val_r[None], scale=dim_r**-0.5
+                    )
+                    delta_r = delta_r.transpose(0, 2, 1, 3).reshape(
+                        batch_r, -1, heads_r * dim_r
+                    )
+                    refined = update + (delta_r.astype(mx.float32) * scale_r).astype(
+                        update.dtype
+                    )
+                    if attention is not None:
+                        valid_r = mx.isfinite(attention[..., audio_start:]).reshape(
+                            1, -1, 1
+                        )
+                        refined = mx.where(valid_r, refined, update)
+                    x = x[:, audio_start:] + refined
+                    x = x + layer.mlp(
+                        _rms(x, layer.post_attention_layernorm.weight, self.eps)
+                    )
+                    continue
                 else:
                     update, query = _attention_with_query(
                         layer.self_attn, normalized, attention
@@ -450,19 +491,21 @@ class AceMusicFlashDiT:
                 vocal,
             )
         )
-        null = mx.concatenate(
-            (
-                self._linear(
-                    mx.broadcast_to(self.weights["prompt_null_emb"], prompt.shape),
-                    "prompt_proj",
-                ),
-                self._linear(
-                    mx.broadcast_to(self.weights["lyrics_null_emb"], lyric.shape),
-                    "lyric_proj",
-                ),
-                vocal,
+        null = None
+        if scale != 1:
+            null = mx.concatenate(
+                (
+                    self._linear(
+                        mx.broadcast_to(self.weights["prompt_null_emb"], prompt.shape),
+                        "prompt_proj",
+                    ),
+                    self._linear(
+                        mx.broadcast_to(self.weights["lyrics_null_emb"], lyric.shape),
+                        "lyric_proj",
+                    ),
+                    vocal,
+                )
             )
-        )
         sequence = mx.arange(len(text) + 1 + model_frames // self.patch)
         valid_end = len(text) + 1 + patches
         attention = mx.where(sequence < valid_end, 0.0, -mx.inf).astype(mx.bfloat16)[
@@ -485,7 +528,9 @@ class AceMusicFlashDiT:
         locked = len(reference) - redo
         momentum = mx.zeros((model_frames, 128), dtype=mx.bfloat16)
         opts = self.settings
-        mx.eval(static, music, text, null, attention, reverse, noise)
+        mx.eval(static, music, text, attention, reverse, noise)
+        if null is not None:
+            mx.eval(null)
 
         def velocity(x, time, step, midpoint):
             nonlocal momentum
