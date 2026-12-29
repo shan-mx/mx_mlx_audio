@@ -642,13 +642,37 @@ class DecoderBlockUpsample(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         # x: [batch, time, channels] (NLC format)
+        w2 = getattr(self, "_poly_w2", None)
+        if w2 is not None:
+            b, t, c = x.shape
+            x_pad = mx.concatenate([mx.zeros((b, 1, c), dtype=x.dtype), x], axis=1)
+            y = mx.conv1d(x_pad, w2.astype(x.dtype))
+            y = y.reshape(b, t * self._poly_s, self._poly_out_dim)
+            if self._poly_bias is not None:
+                y = y + self._poly_bias.astype(x.dtype)
+            return y
         x = self.conv(x)
         if self.trim_right > 0:
             x = x[:, : -self.trim_right, :]
         return x
 
     def step(self, x: mx.array) -> mx.array:
-        """Streaming step with overlap-add for ConvTranspose1d."""
+        """Streaming step with polyphase conv1d or overlap-add for ConvTranspose1d."""
+        w2 = getattr(self, "_poly_w2", None)
+        if w2 is not None:
+            b, t, c = x.shape
+            prev = (
+                mx.zeros((b, 1, c), dtype=x.dtype)
+                if self._poly_prev is None
+                else self._poly_prev
+            )
+            self._poly_prev = x[:, -1:, :]
+            x_pad = mx.concatenate([prev, x], axis=1)
+            y = mx.conv1d(x_pad, w2.astype(x.dtype))
+            y = y.reshape(b, t * self._poly_s, self._poly_out_dim)
+            if self._poly_bias is not None:
+                y = y + self._poly_bias.astype(x.dtype)
+            return y
         y = self.conv(x)
         if self._overflow is not None:
             ov_len = self._overflow.shape[1]
@@ -664,9 +688,34 @@ class DecoderBlockUpsample(nn.Module):
             y = y[:, : -self.trim_right, :]
         return y
 
+    def enable_polyphase(self) -> None:
+        """Precompute stride-1 polyphase conv1d weights for causal ConvTranspose1d (K=2s, stride=s).
+
+        Eliminates zero-dilated im2col buffers in MLX ConvTranspose1d while matching
+        the original output within ~1-2 ULPs (adapted from royisme/breeze-tts-fast, MIT).
+        """
+        if getattr(self, "_poly_w2", None) is not None:
+            return
+        w = self.conv.weight  # [out_dim, 2*s, in_dim]
+        out_dim, kernel_size, in_dim = w.shape
+        s = kernel_size // 2
+        if kernel_size != 2 * s or self.trim_right != s:
+            return
+        w0 = mx.transpose(w[:, s:, :], (1, 0, 2)).reshape(s * out_dim, in_dim)
+        w1 = mx.transpose(w[:, :s, :], (1, 0, 2)).reshape(s * out_dim, in_dim)
+        self._poly_w2 = mx.stack([w0, w1], axis=1)
+        self._poly_bias = self.conv.bias if "bias" in self.conv else None
+        self._poly_out_dim = out_dim
+        self._poly_s = s
+        self._poly_prev = None
+        mx.eval(self._poly_w2)
+        if self._poly_bias is not None:
+            mx.eval(self._poly_bias)
+
     def reset_state(self):
-        """Reset overlap-add buffer."""
+        """Reset overlap-add / polyphase state buffer."""
         self._overflow = None
+        self._poly_prev = None
 
 
 class DecoderBlock(nn.Module):
@@ -887,6 +936,14 @@ class Qwen3TTSSpeechTokenizerDecoder(nn.Module):
         wav = mx.transpose(wav, (0, 2, 1))  # [batch, 1, samples]
 
         return mx.clip(wav, -1.0, 1.0)
+
+    def enable_polyphase(self) -> None:
+        """Convert all DecoderBlockUpsample layers to polyphase stride-1 conv1d."""
+        for mod in self.decoder:
+            if hasattr(mod, "block") and isinstance(mod.block, list):
+                for layer in mod.block:
+                    if isinstance(layer, DecoderBlockUpsample):
+                        layer.enable_polyphase()
 
     def reset_streaming_state(self):
         """Reset all conv buffers, overflow state, and transformer KV cache."""

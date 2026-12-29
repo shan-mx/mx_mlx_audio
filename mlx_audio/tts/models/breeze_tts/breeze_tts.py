@@ -26,6 +26,16 @@ from mlx_audio.tts.models.base import GenerationResult
 from mlx_audio.utils import load_audio
 
 from .config import ModelConfig
+from .fast import (
+    CompiledBackbone,
+    CompiledDepthDecoder,
+    CompiledFirstSampler,
+    QuantizableCodebooksHead,
+    VoicePrefixCache,
+    clone_kv_cache,
+    encode_ref_audio_ephemeral,
+    load_vocoder_decoder_only,
+)
 
 
 def _split_long_segment(text: str, max_chars: int = 600) -> list[str]:
@@ -607,6 +617,8 @@ class _DepthDecoder(nn.Module):
                 f"one codebook token; got sequence length {token_ids.shape[1]}."
             )
         hidden = self.model(token_ids, backbone_hidden_state)[:, -1, :]
+        if isinstance(self.codebooks_head, QuantizableCodebooksHead):
+            return self.codebooks_head.project(head_idx, hidden)
         return hidden @ self.codebooks_head.weight[head_idx]
 
     def start_frame(
@@ -626,6 +638,8 @@ class _DepthDecoder(nn.Module):
         """Predict codebook ``head_idx + 1`` from the token at ``head_idx``."""
         embeds = self.model.embed_codebook_token(token_id, head_idx)
         hidden = self.model.step(embeds, cache)[:, -1, :]
+        if isinstance(self.codebooks_head, QuantizableCodebooksHead):
+            return self.codebooks_head.project(head_idx, hidden)
         return hidden @ self.codebooks_head.weight[head_idx]
 
 
@@ -650,9 +664,7 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(
             config.backbone_hidden_size, self.vocab_size + 1, bias=False
         )
-        self.embed_text_tokens = nn.Embedding(
-            config.text_vocab_size, config.backbone_hidden_size
-        )
+
         self.backbone_model = _Backbone(config)
         self.depth_decoder = _DepthDecoder(config)
         text_config = _TextEncoder._normalize_config(config.text_encoder_config)
@@ -664,6 +676,12 @@ class Model(nn.Module):
         )
         self.tokenizer = None
         self.audio_tokenizer = None
+        self._codec_path: Optional[Path] = None
+        self._compiled_depth: Optional[CompiledDepthDecoder] = None
+        self._compiled_backbone: Optional[CompiledBackbone] = None
+        self._compiled_sampler: Optional[CompiledFirstSampler] = None
+        self._voice_cache: Optional[VoicePrefixCache] = None
+        self._fast_inference: bool = False
 
     @property
     def sample_rate(self) -> int:
@@ -680,6 +698,7 @@ class Model(nn.Module):
         for key, value in weights.items():
             if (
                 key.startswith("codec_model.")
+                or key.startswith("embed_text_tokens.")
                 or key.endswith(".initialized")
                 or "rotary_emb.inv_freq" in key
             ):
@@ -751,8 +770,27 @@ class Model(nn.Module):
             raise FileNotFoundError(
                 f"Breeze checkpoint has no audio_tokenizer at {codec_path}"
             )
-        model.audio_tokenizer = cls._load_audio_tokenizer(codec_path)
+        model._codec_path = codec_path
+        model.audio_tokenizer = load_vocoder_decoder_only(codec_path, bf16=True)
+        model.enable_fast_inference()
         return model
+
+    def enable_fast_inference(self) -> None:
+        """Prepare fast inference structures (split heads, compiled depth/backbone/sampler, voice cache)."""
+        if not isinstance(self.depth_decoder.codebooks_head, QuantizableCodebooksHead):
+            self.depth_decoder.codebooks_head = QuantizableCodebooksHead.from_raw_head(
+                self.depth_decoder.codebooks_head
+            )
+        self._compiled_depth = CompiledDepthDecoder(
+            self.depth_decoder, self.config.codec_vocab_size
+        )
+        self._compiled_backbone = CompiledBackbone(self.backbone_model)
+        self._compiled_sampler = CompiledFirstSampler(
+            self.lm_head, self.vocab_size, self.config.codec_vocab_size
+        )
+        if self._voice_cache is None:
+            self._voice_cache = VoicePrefixCache()
+        self._fast_inference = True
 
     @staticmethod
     def _load_audio_tokenizer(codec_path: Path):
@@ -822,6 +860,13 @@ class Model(nn.Module):
     def _encode_reference(self, ref_audio: Union[str, Path, mx.array]) -> mx.array:
         if self.audio_tokenizer is None:
             raise RuntimeError("Breeze audio tokenizer was not loaded")
+        if (
+            getattr(self.audio_tokenizer, "encoder_model", None) is None
+            and self._codec_path is not None
+        ):
+            return encode_ref_audio_ephemeral(
+                self._codec_path, ref_audio, self.sample_rate
+            )
         if isinstance(ref_audio, (str, Path)):
             audio = load_audio(str(ref_audio), sample_rate=self.sample_rate)
         else:
@@ -1123,40 +1168,98 @@ class Model(nn.Module):
             raise ValueError("Breeze audio tokenizer has no valid decode rate")
         chunk_frames = max(1, int(streaming_interval * self.sample_rate / decode_rate))
 
+        norm_ref_audio = ref_audio
+        norm_ref_text = ref_text
+        if isinstance(norm_ref_audio, (list, tuple)):
+            if len(norm_ref_audio) != 1:
+                raise ValueError(
+                    "Breeze supports exactly one reference audio item per generation."
+                )
+            norm_ref_audio = norm_ref_audio[0]
+        if isinstance(norm_ref_text, (list, tuple)):
+            if len(norm_ref_text) != 1:
+                raise ValueError(
+                    "Breeze supports exactly one reference transcript per generation."
+                )
+            norm_ref_text = norm_ref_text[0]
+        if norm_ref_audio is not None and not norm_ref_text:
+            raise ValueError("Breeze voice cloning requires ref_text with ref_audio.")
+
+        use_fast = bool(self._fast_inference and self._compiled_depth is not None)
+        voice_entry = None
+        if (
+            use_fast
+            and self._voice_cache is not None
+            and isinstance(norm_ref_audio, (str, Path))
+        ):
+            voice_entry = self._voice_cache.get_or_build(
+                self,
+                ref_audio=norm_ref_audio,
+                ref_text=norm_ref_text,
+                speaker=self._speaker(voice),
+            )
+
         total_segments = len(segments)
         for segment_idx, segment_text in enumerate(segments):
             is_last_segment = segment_idx == total_segments - 1
             started = time.perf_counter()
-            cond = self._prompt_embeddings(
-                segment_text,
-                voice=voice,
-                instruct=instruct,
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-            )
             use_cfg = bool(instruct) and cfg_scale not in (None, 1.0)
             scale = 1.0 if cfg_scale is None else cfg_scale
-            if use_cfg:
-                uncond = self._prompt_embeddings(
+
+            if voice_entry is not None:
+                speaker = voice_entry.speaker
+                target_cond = (
+                    f"{speaker}<ins_bos>{instruct}<ins_eos>{segment_text}"
+                    if instruct
+                    else f"{speaker}{segment_text}"
+                )
+                cond = self.text_encoder_proj(
+                    self.text_encoder(self._text_ids(target_cond)[None, :])
+                )
+                cond_cache = clone_kv_cache(voice_entry.prefix_kv)
+                cond_hidden = self.backbone_model(
+                    input_embeddings=cond, cache=cond_cache
+                )[:, -1, :]
+                if use_cfg:
+                    uncond = self.text_encoder_proj(
+                        self.text_encoder(
+                            self._text_ids(f"{speaker}{segment_text}")[None, :]
+                        )
+                    )
+                    uncond_cache = clone_kv_cache(voice_entry.prefix_kv)
+                    uncond_hidden = self.backbone_model(
+                        input_embeddings=uncond, cache=uncond_cache
+                    )[:, -1, :]
+            else:
+                cond = self._prompt_embeddings(
                     segment_text,
                     voice=voice,
-                    instruct=None,
-                    ref_audio=ref_audio,
-                    ref_text=ref_text,
+                    instruct=instruct,
+                    ref_audio=norm_ref_audio,
+                    ref_text=norm_ref_text,
                 )
+                if use_cfg:
+                    uncond = self._prompt_embeddings(
+                        segment_text,
+                        voice=voice,
+                        instruct=None,
+                        ref_audio=norm_ref_audio,
+                        ref_text=norm_ref_text,
+                    )
 
-            cond_cache = self.backbone_model.make_cache()
-            cond_hidden = self.backbone_model(input_embeddings=cond, cache=cond_cache)[
-                :, -1, :
-            ]
-            if use_cfg:
-                uncond_cache = self.backbone_model.make_cache()
-                uncond_hidden = self.backbone_model(
-                    input_embeddings=uncond, cache=uncond_cache
+                cond_cache = self.backbone_model.make_cache()
+                cond_hidden = self.backbone_model(
+                    input_embeddings=cond, cache=cond_cache
                 )[:, -1, :]
+                if use_cfg:
+                    uncond_cache = self.backbone_model.make_cache()
+                    uncond_hidden = self.backbone_model(
+                        input_embeddings=uncond, cache=uncond_cache
+                    )[:, -1, :]
 
-            frames: list[list[int]] = []
-            pending_frames: list[list[int]] = []
+            frames: list[Any] = []
+            first_tokens: list[int] = []
+            pending_frames: list[Any] = []
             if stream:
                 self.audio_tokenizer.decoder.reset_streaming_state()
 
@@ -1190,55 +1293,121 @@ class Model(nn.Module):
                     is_final_chunk=final and is_last_segment,
                 )
 
-            for _ in range(max_tokens):
-                cond_logits = self.lm_head(cond_hidden)
-                if use_cfg:
-                    uncond_logits = self.lm_head(uncond_hidden)
-                    logits = uncond_logits + scale * (cond_logits - uncond_logits)
-                else:
-                    logits = cond_logits
-                logits = self._apply_repetition_penalty(
-                    logits, [frame[0] for frame in frames], repetition_penalty
+            if use_fast and self._compiled_backbone is not None and self._compiled_sampler is not None:
+                bb_state = self._compiled_backbone.init_state(
+                    cond_cache, uncond_cache if use_cfg else None, max_tokens
                 )
-                logits = self._mask_reserved_codec_logits(logits)
-                first = self._sample(
-                    logits,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    allow_eos=True,
+                hidden = (
+                    mx.concatenate([cond_hidden, uncond_hidden], axis=0)
+                    if use_cfg
+                    else cond_hidden
                 )
-                if first == self.vocab_size:
-                    break
-                frame = self._depth_tokens(
-                    first,
-                    cond_hidden,
-                    unconditional_hidden=uncond_hidden if use_cfg else None,
-                    cfg_scale=scale,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                )
-                frames.append(frame)
-                pending_frames.append(frame)
-                if stream and len(pending_frames) >= chunk_frames:
-                    chunk = pending_frames[:chunk_frames]
-                    del pending_frames[:chunk_frames]
-                    pending_codes = mx.array(chunk, dtype=mx.int32)[None, :, :]
-                    stream_audio = self.audio_tokenizer.decoder.streaming_step(
-                        mx.transpose(pending_codes, (0, 2, 1))
+                seen_mask = mx.zeros((self.vocab_size + 1,), dtype=mx.bool_)
+                prev_first: Optional[mx.array] = None
+                prev_frame: Optional[mx.array] = None
+                cfg_s = scale if use_cfg else 1.0
+
+                for step_i in range(max_tokens):
+                    first_arr, seen_mask = self._compiled_sampler(
+                        hidden,
+                        seen_mask,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        cfg_scale=cfg_s,
+                        repetition_penalty=repetition_penalty,
                     )
-                    yield stream_result(
-                        self._audio_vector(stream_audio), len(chunk), final=False
+                    frame_arr = self._compiled_depth(
+                        hidden,
+                        first_arr,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        cfg_scale=cfg_s,
                     )
-                codebooks = mx.array(frame, dtype=mx.int32)[None, None, :]
-                cond_hidden = self.backbone_model(
-                    input_ids=codebooks, cache=cond_cache
-                )[:, -1, :]
-                if use_cfg:
-                    uncond_hidden = self.backbone_model(
-                        input_ids=codebooks, cache=uncond_cache
+                    if step_i + 1 < max_tokens:
+                        hidden = self._compiled_backbone.step(frame_arr, bb_state)
+                        mx.async_eval(first_arr, frame_arr, hidden, seen_mask)
+                    else:
+                        mx.async_eval(first_arr, frame_arr)
+
+                    # Check previous frame EOS while current frame executes on GPU (zero stall).
+                    if prev_first is not None:
+                        if int(prev_first.item()) == self.vocab_size:
+                            prev_first = None
+                            prev_frame = None
+                            break
+                        frames.append(prev_frame)
+                        pending_frames.append(prev_frame)
+                        if stream and len(pending_frames) >= chunk_frames:
+                            chunk = pending_frames[:chunk_frames]
+                            del pending_frames[:chunk_frames]
+                            pending_codes = mx.stack(chunk, axis=0)[None, :, :]
+                            stream_audio = self.audio_tokenizer.decoder.streaming_step(
+                                mx.transpose(pending_codes, (0, 2, 1))
+                            )
+                            yield stream_result(
+                                self._audio_vector(stream_audio), len(chunk), final=False
+                            )
+
+                    prev_first = first_arr
+                    prev_frame = frame_arr
+
+                # Commit final in-flight frame if not EOS
+                if prev_first is not None and int(prev_first.item()) != self.vocab_size:
+                    frames.append(prev_frame)
+                    pending_frames.append(prev_frame)
+            else:
+                for _ in range(max_tokens):
+                    cond_logits = self.lm_head(cond_hidden)
+                    if use_cfg:
+                        uncond_logits = self.lm_head(uncond_hidden)
+                        logits = uncond_logits + scale * (cond_logits - uncond_logits)
+                    else:
+                        logits = cond_logits
+                    logits = self._apply_repetition_penalty(
+                        logits, first_tokens, repetition_penalty
+                    )
+                    logits = self._mask_reserved_codec_logits(logits)
+                    first = self._sample(
+                        logits,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        allow_eos=True,
+                    )
+                    if first == self.vocab_size:
+                        break
+                    first_tokens.append(first)
+                    frame = self._depth_tokens(
+                        first,
+                        cond_hidden,
+                        unconditional_hidden=uncond_hidden if use_cfg else None,
+                        cfg_scale=scale,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                    )
+                    frames.append(frame)
+                    pending_frames.append(frame)
+                    if stream and len(pending_frames) >= chunk_frames:
+                        chunk = pending_frames[:chunk_frames]
+                        del pending_frames[:chunk_frames]
+                        pending_codes = mx.array(chunk, dtype=mx.int32)[None, :, :]
+                        stream_audio = self.audio_tokenizer.decoder.streaming_step(
+                            mx.transpose(pending_codes, (0, 2, 1))
+                        )
+                        yield stream_result(
+                            self._audio_vector(stream_audio), len(chunk), final=False
+                        )
+                    codebooks = mx.array(frame, dtype=mx.int32)[None, None, :]
+                    cond_hidden = self.backbone_model(
+                        input_ids=codebooks, cache=cond_cache
                     )[:, -1, :]
+                    if use_cfg:
+                        uncond_hidden = self.backbone_model(
+                            input_ids=codebooks, cache=uncond_cache
+                        )[:, -1, :]
 
             if not frames:
                 empty_audio = self._empty_audio()
@@ -1269,7 +1438,7 @@ class Model(nn.Module):
                 continue
             if stream:
                 if pending_frames:
-                    pending_codes = mx.array(pending_frames, dtype=mx.int32)[None, :, :]
+                    pending_codes = mx.stack(pending_frames, axis=0)[None, :, :] if use_fast else mx.array(pending_frames, dtype=mx.int32)[None, :, :]
                     stream_audio = self.audio_tokenizer.decoder.streaming_step(
                         mx.transpose(pending_codes, (0, 2, 1))
                     )
@@ -1282,7 +1451,7 @@ class Model(nn.Module):
                 else:
                     self.audio_tokenizer.decoder.reset_streaming_state()
                 continue
-            codes = mx.array(frames, dtype=mx.int32)[None, :, :]
+            codes = mx.stack(frames, axis=0)[None, :, :] if use_fast else mx.array(frames, dtype=mx.int32)[None, :, :]
             audio = self._decode_codes(codes)
             samples = audio.shape[0]
             mx.eval(audio)
