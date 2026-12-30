@@ -12,7 +12,6 @@ from mlx_audio.tts.models.breeze_tts.config import ModelConfig
 from mlx_audio.tts.models.breeze_tts.fast import (
     CompiledBackbone,
     CompiledDepthDecoder,
-    QuantizableCodebooksHead,
     _get_depth_metal_kernel,
 )
 from mlx_audio.tts.models.qwen3_tts.speech_tokenizer import DecoderBlockUpsample
@@ -164,9 +163,8 @@ def test_compiled_backbone_batched_cfg_matches_separate_runs():
 def test_compiled_depth_greedy_matches_reference():
     mx.random.seed(17)
     model = Model(_tiny_config())
-    model.depth_decoder.codebooks_head.weight = (
-        mx.random.normal(model.depth_decoder.codebooks_head.weight.shape) * 0.5
-    )
+    for head in model.depth_decoder.codebooks_head.heads:
+        head.weight = mx.random.normal(head.weight.shape) * 0.5
     hidden = mx.random.normal((1, 64))
 
     ref = model._depth_tokens(
@@ -179,9 +177,6 @@ def test_compiled_depth_greedy_matches_reference():
         top_k=0,
     )
 
-    model.depth_decoder.codebooks_head = QuantizableCodebooksHead.from_raw_head(
-        model.depth_decoder.codebooks_head
-    )
     compiled_depth = CompiledDepthDecoder(model.depth_decoder, model.config.codec_vocab_size)
     fast = compiled_depth(
         hidden, mx.array(2, dtype=mx.int32), temperature=0.0, top_k=0, top_p=1.0

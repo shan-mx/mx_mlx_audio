@@ -53,9 +53,9 @@ def _tiny_config(**overrides):
 def _randomized_model(seed: int = 0) -> Model:
     mx.random.seed(seed)
     model = Model(_tiny_config())
-    head = model.depth_decoder.codebooks_head
-    # The zero-initialized head would make every logit comparison pass.
-    head.weight = mx.random.normal(head.weight.shape) * 0.5
+    # The zero-initialized heads would make every logit comparison pass.
+    for head in model.depth_decoder.codebooks_head.heads:
+        head.weight = mx.random.normal(head.weight.shape) * 0.5
     return model
 
 

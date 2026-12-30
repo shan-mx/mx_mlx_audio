@@ -190,19 +190,27 @@ def test_depth_heads_follow_nested_depth_configuration():
     )
     model = Model(config)
     assert model.depth_decoder.model.embed_tokens.weight.shape == (4 * 7, 16)
-    assert model.depth_decoder.codebooks_head.weight.shape == (3, 12, 7)
+    heads = model.depth_decoder.codebooks_head.heads
+    assert len(heads) == 3
+    assert heads[0].weight.shape == (7, 12)
 
 
 def test_sanitize_materializes_checkpoint_tied_embedding_and_drops_codec():
     depth = mx.zeros((24, 8))
+    raw_head = mx.arange(3 * 12 * 7, dtype=mx.float32).reshape((3, 12, 7))
     sanitized = Model.sanitize(
         {
             "depth_decoder.model.embed_tokens.weight": depth,
             "backbone_model.embed_tokens.embed_audio_tokens.weight": mx.ones((24, 8)),
+            "depth_decoder.codebooks_head.weight": raw_head,
             "codec_model.decoder.weight": mx.zeros((1,)),
             "text_encoder.rotary_emb.inv_freq": mx.zeros((1,)),
         }
     )
+    assert "depth_decoder.codebooks_head.weight" not in sanitized
+    for i in range(3):
+        key = f"depth_decoder.codebooks_head.heads.{i}.weight"
+        assert mx.array_equal(sanitized[key], raw_head[i].T).item()
     assert sanitized["depth_decoder.model.embed_tokens.weight"] is depth
     assert sanitized["backbone_model.embed_tokens.embed_audio_tokens.weight"] is depth
     assert "codec_model.decoder.weight" not in sanitized

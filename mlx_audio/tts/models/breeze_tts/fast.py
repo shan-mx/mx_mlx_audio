@@ -34,23 +34,13 @@ from mlx_audio.utils import load_audio
 
 
 class QuantizableCodebooksHead(nn.Module):
-    """Splits the [num_heads, hidden, vocab] tensor into per-codebook nn.Linear heads."""
+    """Per-codebook hidden->vocab Linear heads for depth-decoded codebooks."""
 
     def __init__(self, num_heads: int, hidden_size: int, vocab_size: int):
         super().__init__()
         self.heads = [
             nn.Linear(hidden_size, vocab_size, bias=False) for _ in range(num_heads)
         ]
-
-    @classmethod
-    def from_raw_head(cls, raw_head) -> "QuantizableCodebooksHead":
-        w = raw_head.weight  # [num_heads, hidden, vocab]
-        num_heads, hidden_size, vocab_size = w.shape
-        obj = cls(num_heads, hidden_size, vocab_size)
-        for i in range(num_heads):
-            obj.heads[i].weight = mx.transpose(w[i], (1, 0))
-        mx.eval([h.weight for h in obj.heads])
-        return obj
 
     def project(self, head_idx: int, x: mx.array) -> mx.array:
         return self.heads[head_idx](x)
@@ -553,10 +543,7 @@ class CompiledDepthDecoder:
         self._compiled_b2.clear()
 
     def _project_head(self, step: int, hidden: mx.array) -> mx.array:
-        head = self.dd.codebooks_head
-        if isinstance(head, QuantizableCodebooksHead):
-            return head.project(step, hidden)
-        return hidden @ head.weight[step]
+        return self.dd.codebooks_head.project(step, hidden)
 
     def _qkv_split(self, layer_idx: int, layer, h: mx.array, batch: int, seq_len: int):
         fused = self._qkv_fused[layer_idx]

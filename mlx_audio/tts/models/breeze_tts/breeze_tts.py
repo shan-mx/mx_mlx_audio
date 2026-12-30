@@ -600,7 +600,7 @@ class _DepthDecoder(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.model = _DepthModel(config)
-        self.codebooks_head = _CodebooksHead(
+        self.codebooks_head = QuantizableCodebooksHead(
             self.model.num_codebooks - 1,
             self.model.hidden_size,
             self.model.vocab_size,
@@ -611,15 +611,13 @@ class _DepthDecoder(nn.Module):
     ) -> mx.array:
         # The most recent input token is codebook N-1, and predicts codebook N.
         head_idx = token_ids.shape[1] - 2
-        if not 0 <= head_idx < self.codebooks_head.weight.shape[0]:
+        if not 0 <= head_idx < len(self.codebooks_head.heads):
             raise ValueError(
                 "Depth decoder input must contain the placeholder and at least "
                 f"one codebook token; got sequence length {token_ids.shape[1]}."
             )
         hidden = self.model(token_ids, backbone_hidden_state)[:, -1, :]
-        if isinstance(self.codebooks_head, QuantizableCodebooksHead):
-            return self.codebooks_head.project(head_idx, hidden)
-        return hidden @ self.codebooks_head.weight[head_idx]
+        return self.codebooks_head.project(head_idx, hidden)
 
     def start_frame(
         self, backbone_hidden_state: mx.array, cache: list[KVCache]
@@ -638,17 +636,7 @@ class _DepthDecoder(nn.Module):
         """Predict codebook ``head_idx + 1`` from the token at ``head_idx``."""
         embeds = self.model.embed_codebook_token(token_id, head_idx)
         hidden = self.model.step(embeds, cache)[:, -1, :]
-        if isinstance(self.codebooks_head, QuantizableCodebooksHead):
-            return self.codebooks_head.project(head_idx, hidden)
-        return hidden @ self.codebooks_head.weight[head_idx]
-
-
-class _CodebooksHead(nn.Module):
-    """Position-specific output projections for depth-decoded codebooks."""
-
-    def __init__(self, num_heads: int, hidden_size: int, vocab_size: int):
-        super().__init__()
-        self.weight = mx.zeros((num_heads, hidden_size, vocab_size))
+        return self.codebooks_head.project(head_idx, hidden)
 
 
 class Model(nn.Module):
@@ -707,6 +695,15 @@ class Model(nn.Module):
         # The official checkpoint ties these embeddings and stores only the
         # depth-decoder tensor in safetensors. MLX modules retain independent
         # parameters, so materialize the matching backbone entry at load time.
+        raw_head = sanitized.pop("depth_decoder.codebooks_head.weight", None)
+        if raw_head is not None:
+            # Legacy checkpoints store one stacked [heads, hidden, vocab] tensor;
+            # expand it into the per-codebook Linear layout used by the model so
+            # head weights can be quantized like any standard nn.Linear.
+            for i in range(raw_head.shape[0]):
+                sanitized[f"depth_decoder.codebooks_head.heads.{i}.weight"] = (
+                    mx.contiguous(mx.transpose(raw_head[i], (1, 0)))
+                )
         tied = "depth_decoder.model.embed_tokens.weight"
         backbone_tied = "backbone_model.embed_tokens.embed_audio_tokens.weight"
         if tied in sanitized:
@@ -776,11 +773,7 @@ class Model(nn.Module):
         return model
 
     def enable_fast_inference(self) -> None:
-        """Prepare fast inference structures (split heads, compiled depth/backbone/sampler, voice cache)."""
-        if not isinstance(self.depth_decoder.codebooks_head, QuantizableCodebooksHead):
-            self.depth_decoder.codebooks_head = QuantizableCodebooksHead.from_raw_head(
-                self.depth_decoder.codebooks_head
-            )
+        """Prepare fast inference structures (compiled depth/backbone/sampler, voice cache)."""
         self._compiled_depth = CompiledDepthDecoder(
             self.depth_decoder, self.config.codec_vocab_size
         )
